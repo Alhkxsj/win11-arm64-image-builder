@@ -9,3 +9,9 @@ view-test
 run.*/
 latest
 instance.lock
+android/out/
+android/android-15/
+android/android-35/
+android.uid
+latest-smp
+smp.tmp

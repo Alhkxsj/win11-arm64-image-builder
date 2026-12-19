@@ -1,0 +1,43 @@
+#!/bin/bash
+# Start the paired Android console backend without requiring an X server.
+set -eu
+umask 077
+cd /home/zl/xnj-lab
+uid=$(cat android.uid)
+[[ $uid =~ ^[0-9]+$ ]] && ((uid >= 10000)) || { echo "Missing APK pairing" >&2; exit 1; }
+if [[ -s latest-smp ]]; then
+  d=$(cat latest-smp)
+  if [[ -s "$d/vm.pid" ]]; then
+    pid=$(cat "$d/vm.pid")
+    if [[ /proc/$pid/exe -ef watch && /proc/$pid/cwd -ef "$d" ]]; then
+      echo "Already running. Open xnj 桌面."
+      exit 0
+    fi
+  fi
+fi
+exec 9>instance.lock
+flock -n 9 || { echo "VM already active" >&2; exit 1; }
+if pidof watch >/dev/null; then echo "Shut down the active VM first" >&2; exit 1; fi
+[[ -c /dev/gzvm && -x watch ]]
+for f in pmu.bin secondary.fd local.py android_bridge.py installed.qcow2 checkpoint.qcow2 windows.qcow2; do
+  [[ -s $f ]] || { echo "Missing $f" >&2; exit 1; }
+done
+[[ $(df -Pk . | tail -1 | awk '{print $4}') -gt 3000000 ]] || { echo "Low disk space" >&2; exit 1; }
+case "${1:-4}" in
+  2) affinity=0=2:1=3 ;;
+  4) affinity=0=0:1=1:2=2:3=3 ;;
+  *) echo "Usage: xnj-android [2|4]" >&2; exit 1 ;;
+esac
+if [[ ! -e smp.qcow2 ]]; then
+  [[ -s stable-phone.qcow2 ]]
+  cp stable-phone.qcow2 smp.tmp
+  mv smp.tmp smp.qcow2
+fi
+[[ -s smp.qcow2 && ! smp.qcow2 -ef desktop.qcow2 ]]
+d=$(mktemp -d "$PWD/run.XXXXXX")
+ln smp.qcow2 "$d/active.qcow2"
+echo "$d" >latest-smp
+cd "$d"
+export XNJ_CPUS=${1:-4} XNJ_ANDROID_UID="$uid"
+echo "$d"
+exec /usr/bin/python3 -u ../local.py "$affinity" >kd.log 2>&1

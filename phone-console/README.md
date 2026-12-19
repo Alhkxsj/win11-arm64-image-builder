@@ -1,5 +1,6 @@
 # xnj 手机本地 Windows 11 ARM64
 
+多核和手机原生界面请先阅读 [Android 控制台](ANDROID.md)。下文记录原单核 X11 路径。
 ## 使用
 
 1. 在手机上打开 Termux:X11，进入现有 Debian 桌面。在应用菜单的系统分类选择 **xnj Windows 11 ARM64**。也可用 Debian 用户 zl 执行 `DISPLAY=:1 /home/zl/xnj-lab/xnj-win`。当前配置依赖此手机可用的 /dev/gzvm 和 X11 会话。无需连接电脑。

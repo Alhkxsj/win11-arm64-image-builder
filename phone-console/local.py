@@ -1,6 +1,7 @@
 """Local boot harness for the isolated ARM64 Windows 26100.4349 test image."""
 
 import hashlib
+import mmap
 import os
 import struct
 import subprocess
@@ -30,6 +31,9 @@ serial = (
     + os.getcwd()
     + "/in,hardware=serial,num=1"
 )
+cpu_count = int(os.getenv("XNJ_CPUS", "1"))
+if cpu_count not in (1, 2, 4):
+    raise SystemExit("Only 1, 2 and 4 CPUs tested")
 args = [
     base + "watch",
     "--extended-status",
@@ -39,7 +43,7 @@ args = [
     "--mem",
     "4096",
     "--cpus",
-    "1",
+    str(cpu_count),
     "--cpu-affinity",
     sys.argv[1],
     "--hypervisor",
@@ -57,7 +61,7 @@ args = [
     "type=stdout,hardware=sbsa,num=1,console,earlycon",
     "--block",
     "active.qcow2,id=esp,bootindex=1,sparse=false",
-    base + "uart.fd",
+    base + ("secondary.fd" if cpu_count > 1 else "uart.fd"),
 ]
 open("uart", "wb").close()
 log = open("vm.log", "wb")
@@ -133,6 +137,18 @@ def prepare(args):
 
 def show(p):
     time.sleep(2)
+    if p.poll() is None and "XNJ_ANDROID_UID" in os.environ:
+        with open("android.log", "wb") as fp:
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "/home/zl/xnj-lab/android_bridge.py",
+                    os.environ["XNJ_ANDROID_UID"],
+                ],
+                stdout=fp,
+                stderr=fp,
+            )
+        return
     if p.poll() is None:
         with open("viewer.log", "wb") as fp:
             subprocess.Popen(
@@ -146,7 +162,7 @@ def show(p):
 prepare(args)
 p = subprocess.Popen(args, stdout=log, stderr=log)
 threading.Thread(target=show, args=(p,), daemon=True).start()
-open("vm.pid", "w").write(str(p.pid))
+Path("vm.pid").write_text(str(p.pid))
 f = open("uart", "rb", buffering=0)
 buf = bytearray()
 t = time.monotonic()
@@ -184,10 +200,113 @@ def advance():
     print("RESUMED debugger break", flush=True)
 
 
+CPU_ON = 0x4A3DFC
+started_cpus = set()
+cpu_handle = None
+handle = None
+
+
+def handoff():
+    # The child guest's simplefb precedes DRAM in this crosvm layout.
+    proc = Path("/proc") / str(p.pid)
+    assert (proc / "exe").samefile("/home/zl/xnj-lab/watch") and (
+        proc / "cwd"
+    ).samefile(".")
+    mapped = []
+    for f in (proc / "fd").iterdir():
+        try:
+            if (
+                "memfd:crosvm_guest" in str(f.readlink())
+                and f.stat().st_size == 0x100400000
+            ):
+                mapped.append(f)
+        except FileNotFoundError:
+            continue
+    assert mapped and p.poll() is None
+    with mapped[0].open("r+b", buffering=0) as stream:
+        region = mmap.mmap(
+            stream.fileno(), 32768, offset=0x400000 + 0xFEE00000 - 0x80000000
+        )
+    assert region[:8] == b"GZPSCI01", region[:8]
+    return region
+
+
+def cpu_on():
+    global cpu_handle
+    ctx = yield 0x3132, b"", b""
+    assert len(ctx) == 912 and q(ctx, 264) == base + CPU_ON
+    func, core, entry, context = struct.unpack_from("<4Q", ctx, 8)
+    target = q(ctx, 8 + 15 * 8)
+    print("CPU_ON", hex(func), core, hex(entry), hex(context), hex(target - base))
+    assert (
+        target == base + 0x4936F0 and func == 0xC4000003 and 1 <= core < cpu_count <= 8
+    )
+    assert (
+        core not in started_cpus and 0x80000000 <= entry < 0x180000000 and not entry % 4
+    )
+    assert not 0xFEE00000 <= entry < 0xFEE08000
+    if not started_cpus:
+        # Route all-but-self IPIs through the guest's explicit GIC affinity
+        # path. Broadcast IRM never completed the boot rendezvous here.
+        assert (yield (base + 0x47DA28, 8)) == bytes.fromhex("09f540b9c9002836")
+        ctrl = q((yield (base + 0xC100F8, 8)))
+        flags = yield (ctrl + 0xF4, 4)
+        print("GIC flags", flags.hex())
+        assert flags == struct.pack("<I", 0x82B)
+        yield 0x3131, struct.pack("<QII", ctrl + 0xF4, 4, 0), struct.pack("<I", 0x80B)
+        assert (yield (ctrl + 0xF4, 4)) == struct.pack("<I", 0x80B)
+    idx = core * 4096
+    with handoff() as mailbox:
+        assert mailbox[idx : idx + 36] == struct.pack(
+            "<9I",
+            0x10000009,
+            0xA9444120,
+            0xB40000B0,
+            0xD280002A,
+            0xF900292A,
+            0xD5033F9F,
+            0xD61F0200,
+            0xD503205F,
+            0x17FFFFFF,
+        )
+        assert not any(mailbox[idx + 64 : idx + 88])
+        mailbox[idx + 64 : idx + 80] = struct.pack("<QQ", context, entry)
+        mailbox.flush()
+        assert struct.unpack_from("<QQ", mailbox, idx + 64) == (context, entry)
+    started_cpus.add(core)
+    yield 0x3135, struct.pack("<I", cpu_handle), b""
+    if len(started_cpus) < cpu_count - 1:
+        assert (yield (base + CPU_ON, 4)) == bytes.fromhex("e0013fd6")
+        yield 0x3134, struct.pack("<Q", base + CPU_ON), b""
+        cpu_handle = handle
+    # Resume at the validated HVC handler with the original BLR return address.
+    data = bytearray(ctx)
+    struct.pack_into("<QQ", data, 24, 0xFEE00000 + idx, 0)
+    struct.pack_into("<Q", data, 248, base + CPU_ON + 4)
+    struct.pack_into("<Q", data, 264, target)
+    for index in range(0, 912, 32):
+        part = data[index : index + 32]
+        yield 0x3160, struct.pack("<III", index, len(part), 912), part
+    assert (yield 0x315F, struct.pack("<III", 0, 912, 0), b"") == data
+    print("PSCI handoff", core)
+
+
+def probe_smp():
+    with handoff() as mailbox:
+        print("AP markers", [q(mailbox, i * 4096 + 80) for i in range(1, cpu_count)])
+    count = int.from_bytes((yield (base + 0xE08A80, 4)), "little")
+    barrier = int.from_bytes((yield (base + 0xE08C4C, 4)), "little")
+    print("KeNumberProcessors", count, "KiBarrierWait", barrier)
+    if count != cpu_count or barrier:
+        print("SMP not confirmed")
+
+
 def timer():
     assert (yield (base + 296, 12)) == bytes.fromhex("5045000064aa22002564e9eb")
     assert (yield (base + 376, 12)) == bytes.fromhex("00a02401000800002a2baf00")
-    # Build 26100.4349, isolated single-vCPU VM. Re-arm the enabled virtual timer on periodic acknowledgement.
+    # Exact build 26100.4349. Keep each processor's comparator and frequency.
+    # After the periodic CNTV_CVAL_EL0 write, clear IMASK only if ENABLE is set.
+    # The disabled timer path and compare values remain guest-controlled.
     src, dst, end = 0x213428, 0x665C00, 0x2133D0
 
     def branch(a, b):
@@ -198,6 +317,8 @@ def timer():
     )
     assert (yield (base + end, 8)) == struct.pack("<II", 0xA8C27BFD, 0xA8C153F3)
     assert (yield (base + dst, 24)) == bytes(24)
+    # MRS x16,CNTV_CTL_EL0 / TBZ x16,#0,done / BIC x16,x16,#2
+    # MSR CNTV_CTL_EL0,x16 / ISB / done: B original epilogue
     ctl = struct.pack(
         "<6I",
         0xD53BE330,
@@ -227,6 +348,13 @@ def timer():
         yield 0x3131, struct.pack("<QII", base + r, len(data), 0), data
         assert (yield (base + r, len(data))) == data
     print("CNTVCT fallback confirmed", flush=True)
+
+    global cpu_handle
+    if cpu_count > 1:
+        assert (yield (base + CPU_ON, 4)) == bytes.fromhex("e0013fd6")
+        yield 0x3134, struct.pack("<Q", base + CPU_ON), b""
+        cpu_handle = handle
+        print("PSCI ready", cpu_handle)
 
 
 def scan():
@@ -372,6 +500,17 @@ try:
                     repr(b[-size:] if size else b""),
                     flush=True,
                 )
+                if (
+                    cpu_count > 1
+                    and len(started_cpus) == cpu_count - 1
+                    and not globals().get("checked")
+                    and size
+                ):
+                    checked = True
+                    resuming = True
+                    task = probe_smp()
+                    readreq(next(task))
+                    continue
                 if base and b"\\disk.sys" in b.lower() and "fixed" not in globals():
                     fixed = True
                     resuming = True
@@ -386,9 +525,36 @@ try:
                     q(b, 24) == base + 0x201370
                     and struct.unpack_from("<I", b, 32)[0] == 0x80000003
                 )
+                if (
+                    0 < q(b, 24) < (1 << 48)
+                    and struct.unpack_from("<I", b, 32)[0] == 0x80000003
+                ):
+                    print(
+                        "Forwarding user-mode breakpoint to guest exception handling",
+                        hex(q(b, 24)),
+                    )
+                    send(
+                        2,
+                        pid,
+                        struct.pack("<IHHI", 0x3136, 0, 0, 0)
+                        + bytes(4)
+                        + struct.pack("<I", 0x80010001)
+                        + bytes(36),
+                    )
+                    pid ^= 1
+                    continue
                 off = q(b, 24) - base
                 print("STOP", hex(off), flush=True)
-                task = advance() if resuming else scan()
+                if (
+                    cpu_count > 1
+                    and cpu_handle
+                    and off == CPU_ON
+                    and struct.unpack_from("<I", b, 32)[0] == 0x80000003
+                ):
+                    resuming = True
+                    task = cpu_on()
+                else:
+                    task = advance() if resuming else scan()
                 readreq(next(task))
                 continue
             send(
@@ -409,3 +575,6 @@ finally:
             p.kill()
             p.wait()
     print("size", f.tell(), "status", p.returncode, flush=True)
+    log.close()
+    f.close()
+    os.close(fd)

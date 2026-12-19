@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=xnj Windows 11 · Android
+Comment=Start the four-core VM for xnj 桌面
+Icon=computer
+Exec=/home/zl/xnj-lab/xnj-android
+Terminal=false
+Categories=System;Emulator;
