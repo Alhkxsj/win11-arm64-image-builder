@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "lock.h"
 #include "policy.h"
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -37,7 +38,7 @@ static unsigned char *fb, *mailbox;
 static void fail(int line, const char *msg) {
   dprintf(2, "xnj failed line %d: %s (%s)\n", line, msg, strerror(errno));
   if (child > 0 && !child_done)
-    kill(child, SIGTERM);
+    stop_child(child);
   _exit(1);
 }
 #define check(e)                                                               \
@@ -143,6 +144,21 @@ static void input(int kind, int a, int b) {
     return;
   event(mousefd, 0, 0, 0);
 }
+static void release_input(void) {
+  if (held)
+    input(3, 0, 0);
+  for (int i = 1; i < 248; i++)
+    if (down[i])
+      input(4, i, 0);
+}
+static int device_alive(int fd) {
+  unsigned char data[512];
+  ssize_t got;
+  do {
+    got = recv(fd, data, sizeof(data), 0);
+  } while (got < 0 && errno == EINTR);
+  return got > 0;
+}
 static void *display(void *unused) {
   (void)unused;
   keyfd = accept(kbd, NULL, NULL);
@@ -158,7 +174,7 @@ static void *display(void *unused) {
       continue;
     }
     fprintf(stderr, "Android attached %u\n", appuid);
-    int initial = 1;
+    int initial = 1, devices_closed = 0;
     unsigned heartbeat = 0;
     struct pollfd p[] = {
         {app, POLLIN, 0}, {keyfd, POLLIN, 0}, {mousefd, POLLIN, 0}};
@@ -171,9 +187,10 @@ static void *display(void *unused) {
           break;
         for (int i = 1; i < 3; i++)
           if (p[i].revents) {
-            byte discardbuf[512];
-            if (recv(p[i].fd, discardbuf, sizeof(discardbuf), 0) <= 0)
+            if (!device_alive(p[i].fd)) {
+              devices_closed = 1;
               goto disconnected;
+            }
           }
         if (p[0].revents) {
           U data[3];
@@ -192,11 +209,10 @@ static void *display(void *unused) {
       }
   disconnected:
     close(app);
-    if (held)
-      input(3, 0, 0);
-    for (int i = 1; i < 248; i++)
-      if (down[i])
-        input(4, i, 0);
+    release_input();
+    if (devices_closed)
+      break;
+    usleep(150000);
   }
   free(frame);
   return NULL;
@@ -297,12 +313,9 @@ static void done(int sig) {
   (void)sig;
   child_done = 1;
 }
-static int run(int n) {
+static int run(int n, int lease) {
   cores = n;
-  check(valid_count(n) && ready() && room(freekib()));
-  int lock =
-      open(STATE "/vm.lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-  check(lock >= 0 && !flock(lock, LOCK_EX | LOCK_NB));
+  check(lease >= 0 && valid_count(n) && ready() && room(freekib()));
   char dir[] = STATE "/run.XXXXXX";
   check(mkdtemp(dir) && !chdir(dir));
   FILE *latest = fopen(STATE "/latest", "w");
@@ -374,8 +387,16 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "serve"))
     return serving();
   if (argc == 3 && !strcmp(argv[1], "run") && strlen(argv[2]) == 1 &&
-      valid_count(argv[2][0] - '0'))
-    return run(argv[2][0] - '0');
+      valid_count(argv[2][0] - '0')) {
+    int lease;
+    int state = reserve(STATE "/vm.lock", &lease);
+    if (state == BUSY) {
+      puts("Already running. Open xnj.");
+      return 0;
+    }
+    check(state == START);
+    return run(argv[2][0] - '0', lease);
+  }
   fprintf(stderr, "Usage: xnj serve | xnj run 2|4|5|6|7|8\n");
   return 2;
 }

@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.xnj.console" android:versionCode="2" android:versionName="0.2">
  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
- <application android:label="xnj 妗岄潰" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+ <application android:label="xnj 桌面" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
   <activity android:name=".Console" android:screenOrientation="sensorLandscape" android:exported="true" android:launchMode="singleTask">
    <intent-filter>
     <action android:name="android.intent.action.MAIN"/>

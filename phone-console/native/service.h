@@ -4,8 +4,10 @@ static int serving(void) {
   int lock = open(STATE "/service.lock",
                   O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
   check(lock >= 0);
-  if (flock(lock, LOCK_EX | LOCK_NB))
+  if (flock(lock, LOCK_EX | LOCK_NB)) {
+    check(errno == EWOULDBLOCK);
     return 0;
+  }
   int running = 0;
   for (;;) {
     if (running > 0 && waitpid(running, NULL, WNOHANG) == running)
@@ -17,19 +19,19 @@ static int serving(void) {
       socklen_t pl = sizeof(peer);
       if (recv(s, &n, 1, 0) == 1 &&
           !getsockopt(s, SOL_SOCKET, SO_PEERCRED, &peer, &pl)) {
-        int vm = open(STATE "/vm.lock",
-                      O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-        int busy = running || vm < 0 || flock(vm, LOCK_EX | LOCK_NB);
-        if (vm >= 0)
-          close(vm);
-        byte res = request(peer.uid, appuid, n, busy, ready(), freekib());
+        int vm = -1;
+        byte res =
+            request(peer.uid, appuid, n, running != 0, ready(), freekib());
+        if (res == START)
+          res = reserve(STATE "/vm.lock", &vm);
         if (res == START) {
           int forked = fork();
           if (!forked) {
             close(s);
             close(lock);
-            _exit(run(n));
+            _exit(run(n, vm));
           }
+          close(vm);
           if (forked < 0)
             res = FAILED;
           else {

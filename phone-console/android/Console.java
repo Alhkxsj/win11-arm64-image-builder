@@ -91,6 +91,7 @@ public final class Console extends Activity {
       });
     }
     start = new Button(this);
+    start.setAllCaps(false);
     start.setText("启动 Windows");
     start.setTextColor(0xff08232a);
     start.setTextSize(16);
@@ -285,6 +286,16 @@ public final class Console extends Activity {
     button(l, "右键", () -> send(5, 0, 0));
     button(l, "上滚", () -> send(6, 1, 0));
     button(l, "下滚", () -> send(6, -1, 0));
+    button(l, "安全\n选项", () -> {
+      if (!ready)
+        return;
+      send(4, 29, 1);
+      send(4, 56, 1);
+      key(111);
+      send(4, 56, 0);
+      send(4, 29, 0);
+    });
+    l.getChildAt(l.getChildCount() - 1).setContentDescription("Ctrl+Alt+Del");
     button(l, "收起", () -> moveTaskToBack(true));
     setContentView(root);
   }
