@@ -23,6 +23,156 @@ public final class Console extends Activity {
   Screen screen;
   TextView state;
   boolean ready;
+  LinearLayout panel;
+  TextView hint;
+  Button start;
+  int cores = 4;
+  boolean pending;
+  volatile LocalServerSocket startup;
+  volatile int attempt;
+
+  TextView line(String text, int size, int color) {
+    TextView v = new TextView(this);
+    v.setText(text);
+    v.setTextSize(size);
+    v.setTextColor(color);
+    v.setGravity(Gravity.CENTER);
+    return v;
+  }
+  android.graphics.drawable.GradientDrawable tile(int color) {
+    android.graphics.drawable.GradientDrawable g =
+        new android.graphics.drawable.GradientDrawable();
+    g.setColor(color);
+    g.setCornerRadius(dp(12));
+    return g;
+  }
+  void launcher(FrameLayout pane) {
+    panel = new LinearLayout(this);
+    panel.setOrientation(LinearLayout.VERTICAL);
+    panel.setGravity(Gravity.CENTER);
+    panel.setBackgroundColor(0xff0b1421);
+    ScrollView scroll = new ScrollView(this);
+    scroll.setFillViewport(true);
+    scroll.addView(panel);
+    scroll.setTag("launch");
+    pane.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+    panel.addView(line("xnj   /   本机虚拟机", 13, 0xff72e1c4));
+    TextView title = line("Windows 11", 32, 0xfff2f6ff);
+    title.setTypeface(Typeface.DEFAULT_BOLD);
+    title.setPadding(0, dp(6), 0, dp(2));
+    panel.addView(title);
+    panel.addView(line("ARM64     ·     4 GiB 内存     ·     1280 × 720", 14,
+                       0xffb5c5dc));
+    LinearLayout row = new LinearLayout(this);
+    row.setGravity(Gravity.CENTER);
+    row.setPadding(0, dp(18), 0, dp(12));
+    panel.addView(row);
+    for (int n : new int[] {2, 4, 5, 6, 7, 8}) {
+      TextView v = line(n + " 核", 14, 0xfff2f6ff);
+      v.setTag(n);
+      v.setSelected(n == cores);
+      v.setBackground(tile(n == cores ? 0xff235c76 : 0xff1b2b41));
+      LinearLayout.LayoutParams lp =
+          new LinearLayout.LayoutParams(dp(56), dp(44));
+      lp.setMargins(dp(3), 0, dp(3), 0);
+      row.addView(v, lp);
+      v.setOnClickListener(view -> {
+        if (pending || ready)
+          return;
+        cores = n;
+        for (int i = 0; i < row.getChildCount(); i++) {
+          View item = row.getChildAt(i);
+          boolean selected = (Integer)item.getTag() == cores;
+          item.setBackground(tile(selected ? 0xff235c76 : 0xff1b2b41));
+          item.setSelected(selected);
+        }
+        hint.setText(cores > 4 ? "高核数实验模式，耗电和发热会增加"
+                               : "建议使用 4 核，关机请用 Windows 开始菜单");
+      });
+    }
+    start = new Button(this);
+    start.setText("启动 Windows");
+    start.setTextColor(0xff08232a);
+    start.setTextSize(16);
+    start.setTypeface(Typeface.DEFAULT_BOLD);
+    start.setBackground(tile(0xff76e2c7));
+    panel.addView(start, new LinearLayout.LayoutParams(dp(366), dp(49)));
+    hint = line("建议使用 4 核，关机请用 Windows 开始菜单", 13, 0xffb5c5dc);
+    hint.setPadding(dp(8), dp(12), dp(8), dp(4));
+    panel.addView(hint);
+    start.setOnClickListener(v -> boot());
+  }
+  void message(String s, boolean wait) {
+    pending = wait;
+    hint.setText(s);
+    start.setText(wait ? "正在连接…" : "启动 Windows");
+    start.setEnabled(!wait);
+  }
+  void cancelBoot() {
+    ++attempt;
+    LocalServerSocket x = startup;
+    if (x != null)
+      try {
+        x.close();
+      } catch (IOException ignored) {
+      }
+    pending = false;
+  }
+  void boot() {
+    if (ready || pending)
+      return;
+    int id = ++attempt, chosen = cores;
+    message("正在联系手机上的 xnj 服务", true);
+    start.postDelayed(() -> {
+      if (attempt == id && pending && !ready) {
+        cancelBoot();
+        message("连接超时，请检查 KernelSU 启动服务", false);
+      }
+    }, 12000);
+    new Thread(() -> {
+      int result = 0;
+      try (LocalServerSocket srv =
+               new LocalServerSocket("org.xnj.console.start1")) {
+        startup = srv;
+        if (attempt != id)
+          return;
+        try (LocalSocket peer = srv.accept()) {
+          if (peer.getPeerCredentials().getUid() != 1000 || attempt != id)
+            return;
+          peer.setSoTimeout(4000);
+          peer.getOutputStream().write(chosen);
+          result = peer.getInputStream().read();
+        }
+      } catch (IOException e) {
+        android.util.Log.i("xnj", e.toString());
+      }
+      int status = result;
+      runOnUiThread(() -> {
+        if (attempt != id || ready)
+          return;
+        switch (status) {
+        case 1:
+          message("正在启动 " + chosen + " 核虚拟机，请等待引导菜单倒计时结束",
+                  true);
+          break;
+        case 2:
+          message("虚拟机已运行，正在重新连接", true);
+          break;
+        case 3:
+          message("手机空间不足，请至少留出 3 GiB", false);
+          break;
+        case 4:
+          message("缺少系统盘、固件或虚拟化设备", false);
+          break;
+        case 5:
+          message("启动请求未通过配对检查", false);
+          break;
+        default:
+          message("未能启动，请检查本机服务和日志", false);
+        }
+      });
+    }, "xnj-launch").start();
+  }
 
   int dp(int n) {
     return (int)(getResources().getDisplayMetrics().density * n);
@@ -119,7 +269,10 @@ public final class Console extends Activity {
     LinearLayout root = new LinearLayout(this);
     root.setBackgroundColor(0xff101925);
     screen = new Screen();
-    root.addView(screen, new LinearLayout.LayoutParams(0, -1, 1));
+    FrameLayout pane = new FrameLayout(this);
+    root.addView(pane, new LinearLayout.LayoutParams(0, -1, 1));
+    pane.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+    launcher(pane);
     LinearLayout l = new LinearLayout(this);
     l.setOrientation(LinearLayout.VERTICAL);
     root.addView(l, new LinearLayout.LayoutParams(dp(78), -1));
@@ -139,8 +292,16 @@ public final class Console extends Activity {
     runOnUiThread(() -> {
       if (generation != id)
         return;
+      boolean wasReady = ready;
       ready = active;
-      state.setText(active ? "xnj\n已连接" : "xnj\n等待主机");
+      ((View)panel.getParent())
+          .setVisibility(active ? View.GONE : View.VISIBLE);
+      if (active) {
+        cancelBoot();
+        message("连接成功", false);
+      } else if (wasReady)
+        message("已断开，正在等待虚拟机连接", false);
+      state.setText(active ? "xnj\n已连接" : "xnj\n未连接");
       state.setTextColor(active ? 0xff64dfbf : 0xffffbc72);
       if (!active)
         screen.pointer = -1;
@@ -163,6 +324,8 @@ public final class Console extends Activity {
   }
   protected void onStop() {
     ++generation;
+    cancelBoot();
+    message("正在检查连接，已启动的虚拟机会自动重连", false);
     ready = false;
     disconnect();
     try {
@@ -181,10 +344,13 @@ public final class Console extends Activity {
       try (LocalServerSocket srv =
                new LocalServerSocket("org.xnj.console.v1")) {
         server = srv;
+        if (generation != id)
+          return;
         try (LocalSocket peer = srv.accept()) {
           if (generation != id || peer.getPeerCredentials().getUid() != 1000)
             continue;
           connection = peer;
+          peer.setSoTimeout(6000);
           queue.clear();
           DataInputStream in = new DataInputStream(peer.getInputStream());
           if (in.readInt() != 0x584e4a31)

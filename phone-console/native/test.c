@@ -18,5 +18,11 @@ int main(void) {
          mode_for(1, 140, 20) == 2 && mode_for(1, 140, 1) == 1);
   assert(kd_status(0x3135, 0xc0000001) && kd_status(0x3130, 0));
   assert(!kd_status(0x3131, 0xc0000001) && !kd_status(0x3135, 0xc0000005));
+  assert(request(10483, 10483, 4, 0, 1, 4096000) == START);
+  assert(request(10482, 10483, 4, 0, 1, 4096000) == DENY);
+  assert(request(10483, 10483, 3, 0, 1, 4096000) == DENY);
+  assert(request(10483, 10483, 8, 1, 1, 4096000) == BUSY);
+  assert(request(10483, 10483, 4, 0, 0, 4096000) == MISSING);
+  assert(request(10483, 10483, 4, 0, 1, 2999999) == FULL);
   puts("native policy checks passed");
 }

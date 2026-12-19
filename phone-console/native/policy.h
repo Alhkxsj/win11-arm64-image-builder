@@ -26,3 +26,15 @@ static inline int mode_for(int online, unsigned elapsed, unsigned idle) {
 static inline int kd_status(uint32_t op, uint32_t status) {
   return status == 0 || (op == 0x3135 && status == 0xc0000001u);
 }
+
+enum result { START = 1, BUSY, FULL, MISSING, DENY, FAILED };
+static inline int request(unsigned peer, unsigned uid, int n, int busy,
+                          int ready, uint64_t kib) {
+  if (!allowed(peer, uid, n))
+    return DENY;
+  if (busy)
+    return BUSY;
+  if (!ready)
+    return MISSING;
+  return room(kib) ? START : FULL;
+}

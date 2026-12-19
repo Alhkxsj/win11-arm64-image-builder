@@ -368,11 +368,14 @@ static int run(int n) {
   fprintf(stderr, "status %d\n", status);
   return status == 0 ? 0 : 1;
 }
+#include "service.h"
 int main(int argc, char **argv) {
   dropped();
+  if (argc == 2 && !strcmp(argv[1], "serve"))
+    return serving();
   if (argc == 3 && !strcmp(argv[1], "run") && strlen(argv[2]) == 1 &&
       valid_count(argv[2][0] - '0'))
     return run(argv[2][0] - '0');
-  fprintf(stderr, "Usage: xnj run 2|4|5|6|7|8\n");
+  fprintf(stderr, "Usage: xnj serve | xnj run 2|4|5|6|7|8\n");
   return 2;
 }
