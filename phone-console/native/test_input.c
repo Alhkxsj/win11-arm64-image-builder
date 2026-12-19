@@ -7,8 +7,10 @@
 static void take(int fd, int kind, int code, int value) {
   unsigned char e[8];
   assert(recv(fd, e, sizeof e, MSG_WAITALL) == 8);
-  assert(word(e) == (unsigned)(kind | (code << 16)) &&
-         word(e + 4) == (unsigned)value);
+  uint32_t words[2];
+  memcpy(words, e, sizeof words);
+  assert(words[0] == (unsigned)(kind | (code << 16)) &&
+         words[1] == (unsigned)value);
 }
 int main(void) {
   int k[2], m[2];

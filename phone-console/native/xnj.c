@@ -56,7 +56,45 @@ static uint64_t freekib(void) {
   check(statvfs(STATE, &v) == 0);
   return (uint64_t)v.f_bavail * v.f_frsize / 1024;
 }
+#ifdef XNJ_FW_HANDOFF
+typedef unsigned char byte;
+typedef uint32_t U;
+#define VM_NAME "xnjfw"
+#define VM_IMAGE ROOT "/win-26100.fd"
+#define VM_DISK STATE "/win-26100.qcow2"
+#define GUEST_ACCESS PROT_READ
+// Firmware owns the guest handoff. Only observe completion for scheduling.
+// Keep all vCPUs on LITTLE cores for another ten seconds after the last AP.
+static void monitor_guest(void) {
+  unsigned complete = 0;
+  while (!child_done) {
+    unsigned now = seconds_now();
+    check(freekib() > 1757812);
+    if (!complete && !memcmp(mailbox, "GZPSCI01", 8)) {
+      int i;
+      for (i = 1; i < cores; i++) {
+        uint64_t *ack = (uint64_t *)(mailbox + i * 4096 + 80);
+        if (__atomic_load_n(ack, __ATOMIC_ACQUIRE) != 1)
+          break;
+      }
+      if (i == cores) {
+        complete = now;
+        fprintf(stderr, "Firmware handoff cores=%d\n", cores);
+      }
+    }
+    if (complete && !online && now - complete >= 10)
+      online = now;
+    usleep(250000);
+  }
+}
+#else
+#define VM_NAME "xnjkd"
+#define VM_IMAGE ROOT "/secondary.fd"
+#define VM_DISK STATE "/active.qcow2"
+#define GUEST_ACCESS (PROT_READ | PROT_WRITE)
 #include "kd.h"
+#define monitor_guest debug_guest
+#endif
 
 static void dropped(void) {
   check(getuid() == 0 && geteuid() == 0);
@@ -278,13 +316,14 @@ static void attach(void) {
       if (readlinkat(dirfd(fds), d->d_name, target, sizeof(target) - 1) < 1 ||
           !strstr(target, "memfd:crosvm_guest"))
         continue;
-      int f = openat(dirfd(fds), d->d_name, O_RDWR | O_CLOEXEC);
+      int flags = (GUEST_ACCESS & PROT_WRITE) ? O_RDWR : O_RDONLY;
+      int f = openat(dirfd(fds), d->d_name, flags | O_CLOEXEC);
       struct stat st;
       if (f < 0)
         continue;
       if (!fstat(f, &st) && st.st_size == 0x100400000LL) {
         fb = mmap(NULL, FRAME, PROT_READ, MAP_SHARED, f, 0);
-        mailbox = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_SHARED, f,
+        mailbox = mmap(NULL, 32768, GUEST_ACCESS, MAP_SHARED, f,
                        0x7f200000);
         check(fb != MAP_FAILED && mailbox != MAP_FAILED);
         close(f);
@@ -301,9 +340,11 @@ static void attach(void) {
 static int ready(void) {
   return !access(ROOT "/watch", X_OK) &&
          !access(ROOT "/lib/ld-linux-aarch64.so.1", X_OK) &&
-         !access(ROOT "/secondary.fd", R_OK) &&
+         !access(VM_IMAGE, R_OK) &&
+#ifndef XNJ_FW_HANDOFF
          !access(ROOT "/pmu.bin", R_OK) &&
-         !access(STATE "/active.qcow2", R_OK | W_OK) &&
+#endif
+         !access(VM_DISK, R_OK | W_OK) &&
          !access("/dev/gzvm", R_OK | W_OK) &&
          !access("/data/misc_ce/0/xnj/installed.qcow2", R_OK) &&
          !access("/data/misc_ce/0/xnj/checkpoint.qcow2", R_OK) &&
@@ -326,10 +367,12 @@ static int run(int n, int lease) {
   int kd = open("kd.log", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
   check(log >= 0 && kd >= 0 && dup2(kd, 2) == 2);
   close(kd);
+#ifndef XNJ_FW_HANDOFF
   check(!mkfifo("in", 0600));
   to_guest = open("in", O_RDWR | O_NONBLOCK | O_CLOEXEC);
   from_guest = open("uart", O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
   check(to_guest >= 0 && from_guest >= 0);
+#endif
   kbd = endpoint("key.sock", 1);
   mouse = endpoint("mouse.sock", 1);
   char count[8], affinity[96] = {0}, serial[512];
@@ -337,9 +380,13 @@ static int run(int n, int lease) {
   for (int i = 0; i < n; i++)
     snprintf(affinity + strlen(affinity), sizeof(affinity) - strlen(affinity),
              "%s%d=%d", i ? ":" : "", i, host_for(i, 0));
+#ifdef XNJ_FW_HANDOFF
+  snprintf(serial, sizeof(serial), "type=sink,hardware=serial,num=1");
+#else
   snprintf(serial, sizeof(serial),
            "type=file,path=%s/uart,input=%s/in,hardware=serial,num=1", dir,
            dir);
+#endif
   struct sigaction sa = {.sa_handler = done,
                          .sa_flags = SA_NOCLDSTOP | SA_RESTART};
   sigaction(SIGCHLD, &sa, NULL);
@@ -353,15 +400,15 @@ static int run(int n, int lease) {
       _exit(126);
     execl(ROOT "/lib/ld-linux-aarch64.so.1", "ld-linux-aarch64.so.1",
           "--library-path", ROOT "/lib", ROOT "/watch", "--extended-status",
-          "run", "--name", "xnjkd", "--mem", "4096", "--cpus", count,
+          "run", "--name", VM_NAME, "--mem", "4096", "--cpus", count,
           "--cpu-affinity", affinity, "--hypervisor", "geniezone",
           "--disable-sandbox", "--no-pmu", "--no-rng", "--no-smt", "--no-usb",
           "--simplefb", "width=1280,height=720,poll-hz=60", "--serial", serial,
           "--serial", "type=stdout,hardware=sbsa,num=1,console,earlycon",
-          "--block", STATE "/active.qcow2,id=esp,bootindex=1,sparse=false",
+          "--block", VM_DISK ",id=esp,bootindex=1,sparse=false",
           "--input", "keyboard[path=key.sock]", "--input",
           "absolute-mouse[path=mouse.sock,width=1280,height=720]",
-          ROOT "/secondary.fd", (char *)NULL);
+          VM_IMAGE, (char *)NULL);
     _exit(127);
   }
   close(log);
@@ -375,7 +422,7 @@ static int run(int n, int lease) {
   pthread_t screen, scheduler;
   check(!pthread_create(&screen, NULL, display, NULL) &&
         !pthread_create(&scheduler, NULL, governor, NULL));
-  debug_guest();
+  monitor_guest();
   int status = 0;
   check(waitpid(child, &status, 0) == child);
   fprintf(stderr, "status %d\n", status);
