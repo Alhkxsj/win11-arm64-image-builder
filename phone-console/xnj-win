@@ -1,0 +1,36 @@
+#!/bin/bash
+set -eu
+umask 077
+base=/home/zl/xnj-lab
+cd "$base"
+export DISPLAY="${DISPLAY:-:1}"
+fail() { echo "$*" >&2; if command -v notify-send >/dev/null; then notify-send "xnj Windows" "$*" || true; fi; exit 1; }
+if [ -s latest ]; then
+ d=$(cat latest)
+ if [ -s "$d/vm.pid" ]; then
+  pid=$(cat "$d/vm.pid")
+  if [ /proc/"$pid"/exe -ef "$base/watch" ] && [ /proc/"$pid"/cwd -ef "$d" ]; then
+   cd "$d"
+   if [ -s viewer.log ]; then
+    id=$(sed -n 's/^window=\([^ ]*\) .*/\1/p' viewer.log|tail -1)
+    if [ -n "$id" ] && xwininfo -id "$id" 2>/dev/null |grep -q 'xnj | Windows';then
+     exec "$base/focus" "$id"
+    fi
+   fi
+   exec "$base/xnj-view" "$pid" >>viewer.log 2>&1
+  fi
+ fi
+fi
+exec 9>"$base/instance.lock"
+flock -n 9 || fail "VM startup in progress"
+if pidof watch >/dev/null; then fail "A test VM is already running";fi
+[ -c /dev/gzvm ] || fail "Missing /dev/gzvm"
+[ "$(df -Pk .|tail -1|awk '{print $4}')" -gt 3000000 ] || fail "Less than 3 GB available"
+for f in desktop.qcow2 installed.qcow2 checkpoint.qcow2 windows.qcow2 watch uart.fd xnj-view local.py pmu.bin; do [ -s "$f" ] || fail "Missing $f";done
+xwininfo -root >/dev/null || fail "Open Termux:X11 first"
+d=$(mktemp -d "$base/run.XXXXXX")
+ln desktop.qcow2 "$d/active.qcow2"
+echo "$d" >latest
+echo "$d"
+cd "$d"
+exec /usr/bin/python3 -u "$base/local.py" 2 >kd.log 2>&1

@@ -1,0 +1,11 @@
+*.bin
+*.log
+*.fd
+*.sock
+watch
+focus
+xnj-view
+view-test
+run.*/
+latest
+instance.lock

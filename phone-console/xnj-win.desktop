@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=xnj Windows 11 ARM64
+Comment=Open the Windows lab on GenieZone
+Icon=computer
+Exec=/home/zl/xnj-lab/xnj-win
+Terminal=false
+Categories=System;Emulator;
