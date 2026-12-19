@@ -27,6 +27,19 @@ powershell -ExecutionPolicy Bypass -File windows_build.ps1   # 會自動提權
 ```
 變數清單見根目錄 README。**Windows 專屬注意**:帳號名用 `$env:DVM_USERNAME`(**不是** Windows 內建的 `$env:USERNAME`＝目前登入者);密碼 `$env:DVM_PASSWORD`(空密碼會擋 RDP/SSH;相容舊 `$env:SSH_PASSWORD`)。
 
+## GZVM(crosvm + GenieZone)profile
+
+`windows_build_gzvm.ps1` 共用同一套 `windows/build.ps1` 流程,只改 VM 設定、驅動清單與固件嵌入:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows_build_gzvm.ps1
+```
+
+- 設定=`vms-gzvm.json`;產物=`win11-droidvm-gzvm.qcow2` + `win11-droidvm-gzvm.vmpkg`。
+- `DRIVER_INSTALL="viostor vioinput NetKVM"`(不用 Gunyah pVM 的 `rdmapool`/`pvmpower`;無音效所以不裝 `viosnd`)。
+- 固件預設找 `..\edk2-aarch64-gzvm\Build\ArmVirtGzvmCrosvm-AArch64\RELEASE_GCC5\FV\EDK2-AARCH64-GZVM-CROSVM.fd`(也試該目錄小寫名與舊目錄的 `EDK2-AARCH64-GZVM.fd`),並以 `manifest.boots[kind=uefi]` 嵌進 `.vmpkg`;`$env:GZVM_FIRMWARE` 可覆蓋、`$env:GZVM_NO_FIRMWARE=1` 可關閉嵌入。
+- 完整欄位依據、`pci_msi`/MBI 依賴與風險見根目錄 [`GZVM_DROIDVM.md`](../GZVM_DROIDVM.md)。
+
 ## 流程(build.ps1,全程離線不開機)
 1. 解析驅動來源 → 掛 ISO 取 `install.wim`
 2. 建 + 掛 VHDX,GPT 分割 ESP(FAT32)+ MSR + Windows(NTFS)
@@ -34,10 +47,11 @@ powershell -ExecutionPolicy Bypass -File windows_build.ps1   # 會自動提權
 4. `dism /Add-Driver /ForceUnsigned` 離線注入 `DRIVER_INSTALL` 指定的驅動;從 `.cat` 萃取簽章憑證 → `C:\DroidVM\certs`
 5. debloat:移除多餘 Appx、關 hibernate、開 RDP、停用 Reserved Storage(全部離線改 hive);首次登入再由 `debloat.ps1` 關遙測 / 非必要服務 / 遙測排程 / Windows Update,並在該帳號桌面放 `enable_windows_update.bat`(想開回更新時跑一下,一次性)
 6. `bcdboot` + `bcdedit` 開 `testsigning` / `nointegritychecks`
-7. 放入 `unattend.xml`(注入帳號)+ staging `setup-ssh.ps1` / OpenSSH / `authorized_keys` / `pvmpower-devnode.ps1` → `C:\DroidVM`
+7. 放入 `unattend.xml`(注入帳號)+ staging `setup-ssh.ps1` / OpenSSH / `authorized_keys` → `C:\DroidVM`;`pvmpower-devnode.ps1` 只在 `DRIVER_INSTALL` 含 `pvmpower`(或為空=全部)時才 stage(GZVM profile 不含,因此首次開機不會建立 `ROOT\PVMPOWER`)
 8. 卸載 VHDX → `qemu-img convert` 成 qcow2
+9. 設了 `OUT_VMPKG` 時再用 `pack-vmpkg.ps1` 打包;設了 `VMPKG_FIRMWARE` 時把該 UEFI 固件以 `boots[kind=uefi]` 嵌進 `.vmpkg`(不設則 `boots: []`,行為不變)
 
-產物是 **OOBE-pending**:第一次開機在 **Gunyah 目標機**上跑 —— 建帳號、autologon、匯憑證、裝 SSH、設「永不睡眠 / 永不關螢幕」與「密碼永不過期」,並全新偵測硬體安裝驅動(含把 `rdmapool` 綁到目標機才有的 `ACPI\RDMA0000`),因此驅動能在開機階段正確載入。
+產物是 **OOBE-pending**:第一次開機在 **Gunyah 目標機**(GZVM profile 則是 **GenieZone 目標機**)上跑 —— 建帳號、autologon、匯憑證、裝 SSH、設「永不睡眠 / 永不關螢幕」與「密碼永不過期」,並全新偵測硬體安裝驅動(Gunyah 會把 `rdmapool` 綁到目標機才有的 `ACPI\RDMA0000`;GZVM profile 不裝 `rdmapool`/`pvmpower`),因此驅動能在開機階段正確載入。
 
 ## 遠端連線
 - **RDP**:離線就開好(`fDenyTSConnections=0`),首次開機只補防火牆;USER 是管理員,預設可連。

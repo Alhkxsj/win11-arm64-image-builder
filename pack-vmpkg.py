@@ -23,8 +23,17 @@ verified against lib/pkg + daemon/vm/pkg):
   -> zero pad to alignUpStrict(0x1000 + manifest_size)   (0x1000 grid; +0x1000 if already aligned)
   data_start (0x1000 grid) compressed(tar) blob, data_size bytes
                              tar (GNU) entries: manifest.json (redundant, ignored on import),
-                             then each disk by archive_path
+                             then each disk by archive_path, then the boot file when
+                             --firmware was given
   -> zero pad to alignUp(data_end)                        (no trailing bytes beyond this)
+
+--firmware embeds a custom UEFI firmware (e.g. EDK2-AARCH64-GZVM-CROSVM.fd) the way the
+app's own exporter does: manifest.boots = [{ archive_path, name, path:"", kind:"uefi",
+size }], the file under that archive_path. On import DroidVM extracts it into the VM's
+boot/ directory and points boot.uefi.firmware at it, so the package needs no host path
+and the firmware is not treated as host access. Older app builds that predate boots[]
+ignore the extra array entry and keep the config's boot.uefi.firmware path as written.
+Without --firmware the manifest stays boots: [] (the pre-existing behaviour).
 
 The reader validates: magic, manifest_version==1, known compression, header<->manifest cross
 checks (app_version_code, compression), exact data_size consumption, and all-zero padding.
@@ -35,6 +44,7 @@ gzip member, so the app's plain java.util.zip.GZIPInputStream reads it unchanged
 Usage:
   pack-vmpkg.py --qcow2 out.qcow2 --config vms.json --out win11.vmpkg
                 [--disk-name win11.qcow2] [--compression gzip|none|xz] [--threads N]
+                [--firmware EDK2-AARCH64-GZVM-CROSVM.fd]
                 [--app-version 1.0] [--app-version-code 1]
 """
 import argparse
@@ -308,6 +318,8 @@ def main():
                     help="data-blob compression (default: gzip; stdlib-only)")
     ap.add_argument("--threads", type=int, default=0,
                     help="gzip worker threads (default 0 = all CPUs; 1 = plain single-threaded gzip)")
+    ap.add_argument("--firmware", default=None,
+                    help="optional UEFI firmware to embed as manifest.boots[kind=uefi]")
     ap.add_argument("--app-version", default="0.0", help="manifest app_version string")
     ap.add_argument("--app-version-code", type=int, default=1, help="manifest app_version_code (u16)")
     args = ap.parse_args()
@@ -315,6 +327,8 @@ def main():
     for p in (args.qcow2, args.config):
         if not os.path.isfile(p):
             raise SystemExit("not found: %s" % p)
+    if args.firmware and not os.path.isfile(args.firmware):
+        raise SystemExit("firmware not found: %s" % args.firmware)
 
     with open(args.config, "r", encoding="utf-8") as fh:
         vm = json.load(fh)
@@ -341,6 +355,22 @@ def main():
     archive_path = sanitize_basename(disk_name)
     disk_size = os.path.getsize(args.qcow2)
 
+    boots = []
+    firmware_archive = None
+    if args.firmware:
+        firmware_name = os.path.basename(args.firmware)
+        firmware_archive = sanitize_basename(firmware_name)
+        if firmware_archive in (archive_path, MANIFEST_NAME):
+            raise SystemExit("firmware archive_path collides with the disk or manifest.json: %s"
+                             % firmware_archive)
+        boots.append({
+            "archive_path": firmware_archive,
+            "name": firmware_name,
+            "path": "",
+            "kind": "uefi",
+            "size": os.path.getsize(args.firmware),
+        })
+
     disk_entry = {
         "archive_path": archive_path,
         "name": disk_name,
@@ -361,7 +391,7 @@ def main():
         "compression": COMPRESSION_NAME[args.compression],
         "vm": vm,
         "disks": [disk_entry],
-        "boots": [],
+        "boots": boots,
         "networks": pkg_networks,
     }
     manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
@@ -388,6 +418,8 @@ def main():
             tar = tarfile.open(fileobj=stream, mode="w", format=tarfile.GNU_FORMAT)
         add_tar_bytes(tar, MANIFEST_NAME, manifest_bytes)    # redundant copy (import ignores it)
         add_tar_file(tar, archive_path, args.qcow2)          # the disk, streamed
+        if firmware_archive:
+            add_tar_file(tar, firmware_archive, args.firmware)   # boot file, streamed
         tar.close()
         if owns:
             stream.close()                                   # flush compression trailer into f
@@ -405,6 +437,11 @@ def main():
     print("[vmpkg] wrote %s" % args.out)
     print("[vmpkg]   disk=%s (%.2f GiB)  compression=%s  data=%.2f GiB  package=%.2f GiB"
           % (archive_path, disk_size / 2**30, args.compression, data_size / 2**30, total / 2**30))
+    if firmware_archive:
+        print("[vmpkg]   firmware=%s (%.2f MiB) -> boots[kind=uefi]"
+              % (firmware_archive, os.path.getsize(args.firmware) / 2**20))
+    else:
+        print("[vmpkg]   firmware: not embedded; boot.uefi.firmware in the config is kept as written")
     print("[vmpkg]   %.1fs, %.0f MB/s in%s"
           % (elapsed, disk_size / 1e6 / elapsed,
              (", %d threads" % threads) if args.compression == "gzip" else ""))

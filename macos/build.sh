@@ -145,7 +145,9 @@ echo "[build] done ✅  -> $OUT_QCOW ($sz)"
 # Optional: pack a ready-to-import .vmpkg (qcow2 + local VM config baked in, incl. the SBSA
 # console for SAC). Device-less, offline; needs python3 (gzip runs on all cores, stdlib only).
 # vms.json (repo root) is the config source; edit it to tune RAM/swiotlb/serial/etc. (see repo
-# README "vmpkg / vms.json").
+# README "vmpkg / vms.json"). VMS_JSON, OUT_VMPKG and VMPKG_FIRMWARE can be set in the
+# environment: VMPKG_FIRMWARE embeds a UEFI firmware (e.g. EDK2-AARCH64-GZVM-CROSVM.fd) as
+# manifest.boots[kind=uefi], the same shape DroidVM's exporter uses (optional).
 if [ -n "${OUT_VMPKG:-}" ]; then
   ROOT="$(cd "$HERE/.." && pwd)"
   VMS_JSON="${VMS_JSON:-$ROOT/vms.json}"
@@ -157,8 +159,15 @@ if [ -n "${OUT_VMPKG:-}" ]; then
     echo "[vmpkg] python3 not found -> skipping .vmpkg (qcow2 is ready)"
   else
     [ -n "${COMPRESS:-}" ] && echo "[vmpkg] note: zstd-compressed qcow2 inside -> needs the crosvm with qcow2 zstd read support"
-    python3 "$ROOT/pack-vmpkg.py" --qcow2 "$OUT_QCOW" --config "$VMS_JSON" \
-      --out "$OUT_VMPKG" --compression "$VMPKG_COMPRESSION" --threads "$VMPKG_THREADS"
+    if [ -n "${VMPKG_FIRMWARE:-}" ]; then
+      [ -f "$VMPKG_FIRMWARE" ] || { echo "[vmpkg] VMPKG_FIRMWARE not found: $VMPKG_FIRMWARE" >&2; exit 1; }
+      python3 "$ROOT/pack-vmpkg.py" --qcow2 "$OUT_QCOW" --config "$VMS_JSON" \
+        --out "$OUT_VMPKG" --compression "$VMPKG_COMPRESSION" --threads "$VMPKG_THREADS" \
+        --firmware "$VMPKG_FIRMWARE"
+    else
+      python3 "$ROOT/pack-vmpkg.py" --qcow2 "$OUT_QCOW" --config "$VMS_JSON" \
+        --out "$OUT_VMPKG" --compression "$VMPKG_COMPRESSION" --threads "$VMPKG_THREADS"
+    fi
     echo "[build] vmpkg ✅  -> $OUT_VMPKG"
   fi
 fi

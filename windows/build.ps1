@@ -237,14 +237,24 @@ $OUT_QCOW    = if ($env:OUT_QCOW)    { $env:OUT_QCOW }         else { Join-Path 
 # (pure PowerShell + the built-in tar.exe). See repo README.
 $OUT_VMPKG   = if ($env:OUT_VMPKG)   { $env:OUT_VMPKG }        else { "" }
 $VMS_JSON    = if ($env:VMS_JSON)    { $env:VMS_JSON }         else { Join-Path $ROOT "vms.json" }
+# Optional: embed this UEFI firmware into the vmpkg as manifest.boots[kind=uefi] (the shape
+# DroidVM's own exporter uses). Import extracts it into the VM's boot/ dir and points
+# boot.uefi.firmware at it, so the GZVM package is self-contained. Empty = pack as before
+# (boots: []), keeping the config's boot.uefi.firmware path untouched.
+$VMPKG_FIRMWARE = if ($env:VMPKG_FIRMWARE) { $env:VMPKG_FIRMWARE } else { "" }
 # %VAR% in output/config paths is expanded (PowerShell itself never does); relative ones resolve against the
 # repo root, not the elevated shell's CWD (system32).
 $OUT_QCOW  = [Environment]::ExpandEnvironmentVariables($OUT_QCOW)
 $OUT_VMPKG = [Environment]::ExpandEnvironmentVariables($OUT_VMPKG)
 $VMS_JSON  = [Environment]::ExpandEnvironmentVariables($VMS_JSON)
+$VMPKG_FIRMWARE = [Environment]::ExpandEnvironmentVariables($VMPKG_FIRMWARE)
 if (-not [IO.Path]::IsPathRooted($OUT_QCOW))                  { $OUT_QCOW  = Join-Path $ROOT $OUT_QCOW }
 if ($OUT_VMPKG -and -not [IO.Path]::IsPathRooted($OUT_VMPKG)) { $OUT_VMPKG = Join-Path $ROOT $OUT_VMPKG }
 if (-not [IO.Path]::IsPathRooted($VMS_JSON))                  { $VMS_JSON  = Join-Path $ROOT $VMS_JSON }
+if ($VMPKG_FIRMWARE -and -not [IO.Path]::IsPathRooted($VMPKG_FIRMWARE)) { $VMPKG_FIRMWARE = Join-Path $ROOT $VMPKG_FIRMWARE }
+if ($OUT_VMPKG -and $VMPKG_FIRMWARE -and -not (Test-Path -LiteralPath $VMPKG_FIRMWARE -PathType Leaf)) {
+    throw "VMPKG_FIRMWARE not found: $VMPKG_FIRMWARE (set it to the built UEFI firmware, or clear it to pack without an embedded firmware)"
+}
 $VMPKG_COMPRESSION = if ($env:VMPKG_COMPRESSION) { $env:VMPKG_COMPRESSION } else { "auto" }   # auto = zstd on all cores when tar.exe has libzstd (Win11), else gzip
 $VMPKG_THREADS = if ($env:VMPKG_THREADS) { [int]$env:VMPKG_THREADS } else { 0 }               # zstd threads, 0 = all
 $COMPRESS    = if ($env:COMPRESS -and $env:COMPRESS -notmatch '^(0|false|no|off)$') { $env:COMPRESS } else { "" }   # 1 = zstd-compress the qcow2 clusters (step 9); 0/false/no/off/unset = off
@@ -256,6 +266,12 @@ $LETTER_WIN  = if ($env:LETTER_WIN)  { $env:LETTER_WIN }       else { Get-FreeDr
 $DRIVER_DIR     = if ($env:DRIVER_DIR)     { $env:DRIVER_DIR }     else { "ZIP/drivers" }
 $DRIVER_INSTALL = if ($env:DRIVER_INSTALL) { $env:DRIVER_INSTALL } else { "" }
 $DRIVER_CERT    = if ($env:DRIVER_CERT)    { $env:DRIVER_CERT }    else { "" }
+# pvmpower is a Gunyah pVM-only driver bound to the root-enumerated ROOT\PVMPOWER devnode; the
+# GZVM profile does not install it. Only stage its first-boot devnode script when pvmpower is
+# actually in DRIVER_INSTALL (or DRIVER_INSTALL is empty = install everything), so a profile
+# without pvmpower does not create a driverless device at first boot. Without this guard the
+# script was staged whenever the driver zip happened to contain it.
+$INSTALL_PVMPOWER = (-not $DRIVER_INSTALL) -or (($DRIVER_INSTALL -split '\s+') -contains 'pvmpower')
 # EMS/SAC (Emergency Management Services): the interactive SAC> console needs the "EMS and SAC Toolset"
 # Feature-on-Demand (sacdrv.sys/sacsess.exe/sacsvr) which the LTSC/Pro ARM64 image does NOT ship.
 # EMS_SAC_SOURCE says where it comes from:
@@ -559,7 +575,11 @@ exit
     # pvmpower devnode: pvmpower.sys binds to the root-enumerated ROOT\PVMPOWER, so the devnode must be created at first boot via SetupAPI
     # (INF/DISM injection does not create a devnode). Stage it if the driver zip has it, skip if not (older drivers lack pvmpower, which is normal).
     $pvmDevnode = Join-Path $zipRoot "pvmpower-devnode.ps1"
-    if (Test-Path $pvmDevnode) { Copy-Item $pvmDevnode "$stage\pvmpower-devnode.ps1" -Force; Write-Host "[pvmpower] staged pvmpower-devnode.ps1" }
+    if ($INSTALL_PVMPOWER -and (Test-Path $pvmDevnode)) {
+        Copy-Item $pvmDevnode "$stage\pvmpower-devnode.ps1" -Force; Write-Host "[pvmpower] staged pvmpower-devnode.ps1"
+    } elseif (-not $INSTALL_PVMPOWER) {
+        Write-Host "[pvmpower] not in DRIVER_INSTALL -> pvmpower-devnode.ps1 not staged (ROOT\PVMPOWER will not be created)" -ForegroundColor DarkGray
+    }
     # OpenSSH installer: $OPENSSH_SRC can be a URL (downloaded to files\) or a local path; empty = do not install SSH. After resolving, copy it into the image.
     # An arm64 .msi is recommended (sets up service/host key/firewall in one step); .zip is also accepted. Non-fatal: if it cannot be obtained, only RDP is set up.
     if ($OPENSSH_SRC) {
@@ -630,8 +650,18 @@ exit
             if ($vmpkgComp -eq "auto") { $vmpkgComp = "none" }
         }
         # Pure PowerShell + the built-in tar.exe (Windows 10 1803+): no python needed.
-        & (Join-Path $ROOT "pack-vmpkg.ps1") -Qcow2 $OUT_QCOW -Config $VMS_JSON `
-            -Out $OUT_VMPKG -Compression $vmpkgComp -Threads $VMPKG_THREADS
+        $vmpkgArgs = @{
+            Qcow2       = $OUT_QCOW
+            Config      = $VMS_JSON
+            Out         = $OUT_VMPKG
+            Compression = $vmpkgComp
+            Threads     = $VMPKG_THREADS
+        }
+        if ($VMPKG_FIRMWARE) {
+            $vmpkgArgs["Firmware"] = $VMPKG_FIRMWARE
+            Write-Host "[vmpkg] embedding firmware: $VMPKG_FIRMWARE" -ForegroundColor Cyan
+        }
+        & (Join-Path $ROOT "pack-vmpkg.ps1") @vmpkgArgs
         Write-Host "[vmpkg] Done  -> $OUT_VMPKG" -ForegroundColor Green
     }
 }

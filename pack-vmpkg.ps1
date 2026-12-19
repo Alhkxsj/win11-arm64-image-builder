@@ -9,8 +9,17 @@
 #                            | u16 compression (1=gzip) | u16 reserved | i64 data_size  (all LE)
 #   0x1000   manifest.json (authoritative)
 #   ...      zero pad to alignUpStrict(0x1000 + manifest_size)  (+0x1000 when already aligned)
-#   ...      gzip(tar: manifest.json, then the disk by archive_path), data_size bytes
+#   ...      gzip(tar: manifest.json, then the disk by archive_path, then the boot file
+#            when -Firmware was given), data_size bytes
 #   ...      zero pad to the next 0x1000 boundary, nothing after
+#
+# -Firmware embeds a custom UEFI firmware (e.g. EDK2-AARCH64-GZVM-CROSVM.fd) the way the
+# app's own exporter does: manifest.boots = [{ archive_path, name, path:"", kind:"uefi",
+# size }], the file under that archive_path. On import DroidVM extracts it into the VM's
+# boot/ directory and points boot.uefi.firmware at it, so the package needs no host path
+# and the firmware is not treated as host access. Older app builds that predate boots[]
+# ignore the extra array entry and keep the config's boot.uefi.firmware path as written.
+# Without -Firmware the manifest stays boots: [] (the pre-existing behaviour).
 #
 # The app's tar reader checks no magic and no checksum (name/size/typeflag only, GNU 'L'
 # longnames understood), but bsdtar's default pax format writes extended-header entries it
@@ -28,6 +37,7 @@
 # Usage:
 #   pack-vmpkg.ps1 -Qcow2 out.qcow2 -Config vms.json -Out win11.vmpkg
 #                  [-DiskName win11.qcow2] [-Compression auto|zstd|gzip|none] [-Threads N]
+#                  [-Firmware EDK2-AARCH64-GZVM-CROSVM.fd]
 #                  [-AppVersion 0.0] [-AppVersionCode 1]
 
 [CmdletBinding()]
@@ -39,6 +49,7 @@ param(
     [string]$DiskFormat = "qcow2",
     [ValidateSet("auto", "zstd", "gzip", "none")][string]$Compression = "auto",
     [int]$Threads = 0,          # zstd worker threads; 0 = all logical processors
+    [string]$Firmware = "",     # optional UEFI firmware to embed as manifest.boots[kind=uefi]
     [string]$AppVersion = "0.0",
     [int]$AppVersionCode = 1
 )
@@ -108,6 +119,17 @@ foreach ($p in @($Qcow2, $Config)) {
 $Qcow2 = (Resolve-Path -LiteralPath $Qcow2).ProviderPath
 $Config = (Resolve-Path -LiteralPath $Config).ProviderPath
 if (-not [IO.Path]::IsPathRooted($Out)) { $Out = Join-Path (Get-Location).ProviderPath $Out }
+$firmwareName = ""
+$firmwareArchive = ""
+$firmwareSize = [long]0
+if ($Firmware) {
+    if (-not (Test-Path -LiteralPath $Firmware -PathType Leaf)) { throw "firmware not found: $Firmware" }
+    $Firmware = (Resolve-Path -LiteralPath $Firmware).ProviderPath
+    $firmwareName = [IO.Path]::GetFileName($Firmware)
+    $firmwareArchive = [regex]::Replace($firmwareName, "[^A-Za-z0-9._-]", "_")
+    if (-not $firmwareArchive) { $firmwareArchive = "firmware.fd" }
+    $firmwareSize = (Get-Item -LiteralPath $Firmware).Length
+}
 $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
 if (-not $tar) { throw "tar.exe not found (ships with Windows 10 1803+)" }
 $tarVersion = (& $tar.Source --version 2>&1 | Out-String).Trim()
@@ -146,7 +168,21 @@ if (-not $DiskName) { $DiskName = [IO.Path]::GetFileName($Qcow2) }
 # Mirror the app's archive_path: the basename, stripped to a safe token.
 $archivePath = [regex]::Replace([IO.Path]::GetFileName($DiskName), "[^A-Za-z0-9._-]", "_")
 if (-not $archivePath) { $archivePath = "disk.img" }
+if ($firmwareArchive) {
+    if ($firmwareArchive -eq $archivePath) { throw "firmware and disk archive_path collide: $firmwareArchive" }
+    if ($firmwareArchive -eq "manifest.json") { throw "firmware archive_path collides with manifest.json" }
+}
 $diskSize = (Get-Item -LiteralPath $Qcow2).Length
+$boots = @()
+if ($firmwareArchive) {
+    $boots = @([ordered]@{
+        archive_path = $firmwareArchive
+        name         = $firmwareName
+        path         = ""
+        kind         = "uefi"
+        size         = $firmwareSize
+    })
+}
 
 $manifest = [ordered]@{
     manifest_version = $MANIFEST_VERSION
@@ -166,7 +202,7 @@ $manifest = [ordered]@{
         readonly     = $false
         bus          = "virtio"
     })
-    boots            = @()
+    boots            = @($boots)
     networks         = @($pkgNetworks)
 }
 $manifestJson = $manifest | ConvertTo-Json -Depth 32
@@ -175,8 +211,10 @@ if ($manifestBytes.Length -gt 0xFFFF) { throw "manifest too large: $($manifestBy
 if ($AppVersionCode -lt 0 -or $AppVersionCode -gt 0xFFFF) { throw "app_version_code out of u16 range: $AppVersionCode" }
 
 # --- data section: tar.exe -> temp file -------------------------------------------------
-# Staged so the tar holds exactly two members named exactly right; the disk is hardlinked
-# (same-volume, instant) rather than copied, with a copy fallback for cross-volume temps.
+# Staged so the tar holds exactly the members named exactly right; the disk (and the
+# firmware, when given) is hardlinked (same-volume, instant) rather than copied, with a
+# copy fallback for cross-volume temps. Order mirrors the app's exporter: manifest.json,
+# disks, boots.
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("vmpkg-" + [IO.Path]::GetRandomFileName())
 New-Item -ItemType Directory -Path $stage | Out-Null
 $dataTmp = Join-Path $stage "data.blob"
@@ -189,6 +227,15 @@ try {
     } catch {
         Copy-Item -LiteralPath $qcow2Full -Destination $diskStaged
     }
+    if ($firmwareArchive) {
+        $fwStaged = Join-Path $stage $firmwareArchive
+        $fwFull = (Get-Item -LiteralPath $Firmware).FullName
+        try {
+            New-Item -ItemType HardLink -Path $fwStaged -Target $fwFull -ErrorAction Stop | Out-Null
+        } catch {
+            Copy-Item -LiteralPath $fwFull -Destination $fwStaged
+        }
+    }
 
     $tarArgs = @("-c", "--format", "gnutar")
     switch ($Compression) {
@@ -196,6 +243,7 @@ try {
         "zstd" { $tarArgs += @("--zstd", "--options", "zstd:compression-level=$ZSTD_LEVEL,zstd:threads=$Threads") }
     }
     $tarArgs += @("-f", $dataTmp, "-C", $stage, "manifest.json", $archivePath)
+    if ($firmwareArchive) { $tarArgs += $firmwareArchive }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     & $tar.Source @tarArgs
     if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
@@ -254,6 +302,12 @@ $total = (Get-Item -LiteralPath $Out).Length
 Write-Host ("[vmpkg] wrote {0}" -f $Out)
 Write-Host ("[vmpkg]   disk={0} ({1:N2} GiB)  compression={2}  data={3:N2} GiB  package={4:N2} GiB" -f `
     $archivePath, ($diskSize / 1GB), $Compression, ($dataSize / 1GB), ($total / 1GB))
+if ($firmwareArchive) {
+    Write-Host ("[vmpkg]   firmware={0} ({1:N2} MiB) -> boots[kind=uefi]" -f `
+        $firmwareArchive, ($firmwareSize / 1MB))
+} else {
+    Write-Host ("[vmpkg]   firmware: not embedded; boot.uefi.firmware in the config is kept as written") -ForegroundColor DarkYellow
+}
 Write-Host ("[vmpkg]   {0:N1}s, {1:N0} MB/s in{2}  ({3})" -f `
     $sw.Elapsed.TotalSeconds, ($diskSize / 1e6 / [Math]::Max($sw.Elapsed.TotalSeconds, 1e-6)), `
     $(if ($Compression -eq "zstd") { ", $Threads threads" } else { "" }), $tarVersion.Split("`n")[0].Trim())

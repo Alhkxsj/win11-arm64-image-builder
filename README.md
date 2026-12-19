@@ -1,6 +1,6 @@
 # win11-arm64-image-builder
 
-把 **Win11 ARM64 ISO + 自簽 gunyah/virtio 驅動**全自動建成一顆可直接在 **DroidVM（Gunyah/crosvm）上開機的 qcow2**。
+把 **Win11 ARM64 ISO + 自簽 gunyah/virtio 驅動**全自動建成一顆可直接在 **DroidVM（Gunyah/crosvm）上開機的 qcow2**；另備 **crosvm + MediaTek GenieZone（`/dev/gzvm`）** 的 GZVM profile（見下方「DroidVM crosvm + GenieZone（GZVM）profile」）。
 
 產物預設:本機帳號 `USER`(自動登入、密碼永不過期)、testsigning + nointegritychecks 已開、驅動已裝、SSH/RDP 已開、已 debloat(含關閉 Windows Update,桌面有 `enable_windows_update.bat` 可開回)、永不睡眠 / 永不關螢幕、停用 Reserved Storage、IPv6 SLAAC 用 EUI-64(位址可由 MAC 推算)。
 
@@ -36,7 +36,7 @@ bash macos_build.sh
 |---|---|
 | `SRC_ISO` | **必填**。Win11 ARM64 ISO(URL 或路徑) |
 | `DRIVERS_DIR` | 驅動來源:GitHub release zip URL / 本地 zip / 本地資料夾。預設抓 `gunyah-guest-drivers-windows` 的 `dev` release |
-| `DRIVER_INSTALL` | 只安裝這些驅動子資料夾(預設 `NetKVM rdmapool pvmpower vioinput viostor vioscsi`;必須含開機碟 `viostor`) |
+| `DRIVER_INSTALL` | 只安裝這些驅動子資料夾(預設 `NetKVM rdmapool pvmpower vioinput viostor vioscsi viosnd viofs`;必須含開機碟 `viostor`。GZVM 入口改用 `viostor vioinput NetKVM`，見 GZVM 章節) |
 | `DRIVER_CERT` | 簽章憑證(空 = 從驅動 `.cat` 自動萃取) |
 | `IMAGE_INDEX` | install.wim 版本索引(空 = 列出讓你選) |
 | `USERNAME` / `PASSWORD` | 建立的本機管理員帳號。macOS 用 `USERNAME` / `PASSWORD`;Windows 用 `$env:DVM_USERNAME` / `$env:DVM_PASSWORD` |
@@ -79,13 +79,14 @@ SAC 走 ACPI SPCR,SPCR 由 edk2 依 crosvm 傳入的 SBSA UART FDT 節點生成,
 - **打包器**:兩份等價實作,容器 byte-exact 對齊 app 的 `PackageHeader`/`VMExportTask`(壓縮(GNU-tar)),壓縮都吃滿全部核心:
   - Windows 路線用 **`pack-vmpkg.ps1`**——純 PowerShell + 內建 `tar.exe`(Win10 1803+),**零額外相依,不需要 Python**。預設 `-Compression auto`:`tar.exe` 帶 libzstd(Win11)就用 **zstd 多執行緒**(`-Threads`,預設全核;app 自家匯出也是 zstd),否則退回 gzip(bsdtar 的 gzip 只有單執行緒):
     ```powershell
-    .\pack-vmpkg.ps1 -Qcow2 out.qcow2 -Config vms.json -Out win11.vmpkg   # [-Compression auto|zstd|gzip|none] [-Threads N]
+    .\pack-vmpkg.ps1 -Qcow2 out.qcow2 -Config vms.json -Out win11.vmpkg   # [-Compression auto|zstd|gzip|none] [-Threads N] [-Firmware firmware.fd]
     ```
   - macOS 路線用 **`pack-vmpkg.py`**(純 Python 3 stdlib,macOS 內建 python3)。gzip 是 pigz 式多執行緒(`--threads`,預設全核),輸出仍是單一標準 gzip member,app 端照常讀:
     ```bash
-    python3 pack-vmpkg.py --qcow2 out.qcow2 --config vms.json --out win11.vmpkg   # [--threads N]
+    python3 pack-vmpkg.py --qcow2 out.qcow2 --config vms.json --out win11.vmpkg   # [--threads N] [--firmware firmware.fd]
     ```
-  - 入口變數:`VMPKG_COMPRESSION`(Windows 預設 `auto`、macOS 預設 `gzip`;`COMPRESS=1` 時兩者預設改為 `none`,見下)、`VMPKG_THREADS`(0 = 全核)。
+  - 入口變數:`VMPKG_COMPRESSION`(Windows 預設 `auto`、macOS 預設 `gzip`;`COMPRESS=1` 時兩者預設改為 `none`,見下)、`VMPKG_THREADS`(0 = 全核)、`VMPKG_FIRMWARE`(可選,把自訂 UEFI 固件嵌進 `.vmpkg`)。
+- **自訂 UEFI 固件（可選，GZVM profile 預設啟用）**：`pack-vmpkg.ps1 -Firmware` / `pack-vmpkg.py --firmware`（Windows 建置走 `$env:VMPKG_FIRMWARE`，macOS 走同名環境變數）把固件以 App 原生的 `manifest.boots[]`（`kind: "uefi"`，tar 內放在 disk 之後）放進 `.vmpkg`；App 匯入時解到該 VM 的 `boot/` 目錄並把 `boot.uefi.firmware` 自動改指過去，因此不需要目標機上的路徑，也不會被當成 host access 剝離。**不傳參數＝`boots: []`，與原本行為相同。** 依賴 App 的 `boots[]` 匯入支援（當前 master 有）；詳見 `GZVM_DROIDVM.md` §4。
 - **網路**:`vms.json` 的 `networks[]` 每個 NIC 帶 `pkg_network_ref`,並可內嵌 `pkg_network`(app 的 NetworkConfig,schema 2)。打包器把定義搬到 manifest 頂層 `networks[]` 並標上同一個 ref,即 app 匯出的形狀。匯入時「existing」模式依 **name** 對應到裝置上既有的網路(預設模板指向 `br-wifi`),「auto」模式會照定義**新建**一個(name / bridge 撞名會加尾碼)。
 - **單一檔 ≥ 8 GiB**(未壓縮的 qcow2 就會):GNU tar 用 base-256 記大小,app 的 `TarReader` 讀成 0 → 匯入得到 **0 B 磁碟**。打包器改寫成 12 位八進位(app 自己的 `TarWriter` 就是這樣寫,GNU tar / bsdtar / Python 也讀得懂):Python 版任何壓縮都適用;PowerShell 版只有 `-Compression none` 能改(壓縮串流裡改不到),其他情況印警告。根本解法是 app 端 `TarReader.parseOctal` 補 base-256。
 - **qcow2 壓縮 × vmpkg 壓縮怎麼搭**(路線 A 同一顆映像實測;qcow2 zstd 需新版 crosvm 直讀):
@@ -100,6 +101,28 @@ SAC 走 ACPI SPCR,SPCR 由 edk2 依 crosvm 傳入的 SBSA UART FDT 節點生成,
 
 > 相容性:`serial_ports` 是 app 新欄位。新版 app 讀它(自動帶上 SBSA 主控台);舊版 app 匯入會忽略它、靠 ensureDefaults 補 COM 四顆(只是少了 SBSA,不會壞)。
 
+## DroidVM crosvm + GenieZone（GZVM）profile
+
+除了原本的 **Gunyah** 路線，本倉庫另備一份 **crosvm 後端 + MediaTek GenieZone（`/dev/gzvm`）** 的 VM profile，**不取代**原入口：
+
+| 項目 | 內容 |
+|---|---|
+| 入口 | `windows_build_gzvm.ps1`（x64 Windows，流程同 `windows_build.ps1`） |
+| 設定 | `vms-gzvm.json`（`backend: crosvm`、`hypervisor: geniezone`、`protected_vm: protected_normal`） |
+| 產物 | `win11-droidvm-gzvm.qcow2` + `win11-droidvm-gzvm.vmpkg`（仍保留 `.vmpkg`/qcow2/zstd；**不**轉 raw） |
+| 驅動 | `DRIVER_INSTALL = "viostor vioinput NetKVM"`（GZVM 首啟不需要 Gunyah pVM 的 `rdmapool`/`pvmpower`） |
+| 固件 | 預設找 `..\edk2-aarch64-gzvm\Build\ArmVirtGzvmCrosvm-AArch64\RELEASE_GCC5\FV\EDK2-AARCH64-GZVM-CROSVM.fd`（也相容舊目錄的 `EDK2-AARCH64-GZVM.fd`），嵌進 `.vmpkg` 的 `boots[]`；也可用 `$env:GZVM_FIRMWARE` 指定、`$env:GZVM_NO_FIRMWARE=1` 關閉 |
+
+重點差異（完整欄位依據、風險與 DroidVM 源碼路徑見 **`GZVM_DROIDVM.md`**）：
+
+- **明確 `hypervisor: "geniezone"`**：`auto` 的解析順序是 KVM → Gunyah → … → GenieZone；機器同時有 `/dev/kvm` 時會選錯。
+- `protected_vm: protected_normal`（App 對 crosvm+geniezone 的預設；`protected_without_firmware` 是 Gunyah pVM 用，GZVM 首啟不用）。
+- `swiotlb_mb: 0`、`cpu_count: 1`、`smt: false`、`pmu: false`、`hugepages: false`、`usb: false`、`rng: false`、無音效（`peripherals: []`）；simplefb 開、gpu-0 關、`display_blit_provider: OFF`；保留 SBSA 主控台（`console: true`）與 COM sink。
+- `boot.uefi.vars_enabled: false`：edk2-aarch64-gzvm 目前使用記憶體變數（`EmuVariableFvbRuntimeDxe`），首啟靠 ESP 的 `\EFI\BOOT\BOOTAA64.EFI`；不假設 pflash 可用。
+- `boot.uefi.firmware` 在 `vms-gzvm.json` 內是**佔位路徑**；固件嵌入時匯入器會改寫成 VM 的 `boot/` 檔案。未嵌入時才需要把 FD 放到該路徑並在匯入時保留 host access（或匯入後手動選檔）。
+- **`pci_msi: true` 的依賴**：目前 DroidVM daemon 的 `mbi()` 只在 Gunyah 傳 `--mbi-spis`；本路線依賴 crosvm 讓 **GenieZone 預設啟用 MBI（64 SPIs + GICv2m FDT 節點）**。crosvm 改動落地前 PCI 可能退回 INTx。
+- 原 Gunyah 的 `vms.json` / `windows_build.ps1` 預設不變；`pack-vmpkg.*` 不傳固件參數時仍是 `boots: []`；`pvmpower-devnode.ps1` 現在只在 `DRIVER_INSTALL` 含 `pvmpower`（或為空=全部）時才 stage。
+
 ## 需求
 
 - **macOS:** `brew install qemu wimlib xorriso colima docker`;另需約 **50 GB** 可用空間放中間產物(工作 qcow2 / 安裝 ISO / 驅動,位於 `macos/files`)。testsigning 的 BCD patch 用 Colima 容器內的 hivex 代跑,故無需另一台 Linux
@@ -110,10 +133,13 @@ SAC 走 ACPI SPCR,SPCR 由 edk2 依 crosvm 傳入的 SBSA UART FDT 節點生成,
 ```
 macos_build.sh      路線 B 入口(改變數後 bash 執行)
 windows_build.ps1   路線 A 入口(改變數後以系統管理員執行)
+windows_build_gzvm.ps1  crosvm + GenieZone (GZVM) profile 入口(另見 GZVM_DROIDVM.md)
+GZVM_DROIDVM.md     GZVM profile 欄位依據、固件嵌入、驅動、依賴與風險
 macos/              路線 B 實作:build.sh + 00/02/03 階段 + autounattend / gunyah-oobe + Colima BCD patch
 windows/            路線 A 實作:build.ps1 + unattend(詳見 windows/README.md)
 pack-vmpkg.py       qcow2 + vms.json → .vmpkg 打包器(純 stdlib,多執行緒 gzip;macOS 路線 OUT_VMPKG 用,也可獨立執行)
 pack-vmpkg.ps1      同上的 Windows 版(純 PowerShell + 內建 tar.exe,zstd 多執行緒;Windows 路線 OUT_VMPKG 用)
 vms.json            出廠 VM 設定模板(RAM/swiotlb/序列埠/boot);本地維護,打包時烙入 vmpkg
+vms-gzvm.json       GZVM(crosvm + geniezone)VM 設定模板;windows_build_gzvm.ps1 用
 files/              各路線的中間產物快取(URL 下載 / zip 解壓,已 gitignore)
 ```
