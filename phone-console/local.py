@@ -420,7 +420,7 @@ try:
         if not data:
             time.sleep(0.005)
         buf.extend(data)
-        if time.monotonic() - t > 16 and not seen and time.monotonic() - last > 5:
+        if time.monotonic() - t > 60 and not seen and time.monotonic() - last > 5:
             send(6, 0)
             last = time.monotonic()
         while len(buf) >= 16:
