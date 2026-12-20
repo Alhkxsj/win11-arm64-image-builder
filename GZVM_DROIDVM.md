@@ -252,3 +252,26 @@ firmware（本仓库 `edk2-aarch64-gzvm/`）：
 - `ArmVirtPkg/ArmVirtGzvm.fdf`：FD 布局；`docs/adr/0001-gzvm-architecture.md`
 - `ArmVirtPkg/ArmVirtGzvm.dsc:330+`：`EmuVariableFvbRuntimeDxe`；`QEMU_PV_VARS=FALSE`
 - `ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc:54`：内存变量驱动
+
+## 26100.4349 八核真机实验配置
+
+`vms-gzvm-26100.json` 单独用于本地的 4 GiB、八核、关闭外部 KD 的
+Windows 11 ARM64 测试盘。保留单核模板。启动时把八个 vCPU 限定在
+手机的 0–3 号核，配套固件按扁平 MPIDR 发布空闲计数。标准配置没有
+测试控制器在启动后重新分配亲和性的功能。首次测试禁用网络。
+
+使用启用了 GenieZone 和 Android 显示服务的 DroidVM 设备版 crosvm。
+WSL 的 glibc 验证程序不能直接替代 App 内的 Android 可执行文件。
+导入前先在空间充足的工作盘上合并快照，父盘路径必须可读，检查镜像后再打包。
+禁止直接打包依赖手机绝对路径的写入层。
+
+```bash
+qemu-img convert -f qcow2 -O qcow2 local-chain.qcow2 windows-flat.qcow2
+qemu-img check windows-flat.qcow2
+qemu-img compare local-chain.qcow2 windows-flat.qcow2
+python3 pack-vmpkg.py --qcow2 windows-flat.qcow2 --config vms-gzvm-26100.json \
+  --firmware win-26100-idle.fd --compression gzip --threads 2 --out windows-8c.vmpkg
+```
+
+以上命令假定本机已有可解析完整父链的 local-chain.qcow2。未在已安装的
+DroidVM 中验证完整系统盘导入、显示或触控。版本升级后须重新核对固件。
