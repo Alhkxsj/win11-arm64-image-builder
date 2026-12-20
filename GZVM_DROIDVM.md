@@ -257,8 +257,8 @@ firmware（本仓库 `edk2-aarch64-gzvm/`）：
 
 `vms-gzvm-26100.json` 单独用于本地的 4 GiB、八核、关闭外部 KD 的
 Windows 11 ARM64 测试盘。保留单核模板。启动时把八个 vCPU 限定在
-手机的 0–3 号核，配套固件按扁平 MPIDR 发布空闲计数。标准配置没有
-测试控制器在启动后重新分配亲和性的功能。首次测试禁用网络。
+手机的 0–3 号核，配套固件按扁平 MPIDR 发布空闲计数。配套新版 crosvm 根据
+模板完整名称和固件指令匹配启用动态绑核，改名后仅保留固定绑核。首次测试禁用网络。
 
 使用启用了 GenieZone 和 Android 显示服务的 DroidVM 设备版 crosvm。
 WSL 的 glibc 验证程序不能直接替代 App 内的 Android 可执行文件。
