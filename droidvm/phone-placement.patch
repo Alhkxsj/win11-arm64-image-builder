@@ -1,0 +1,47 @@
+diff --git a/tests/vm_inventory_contract.cpp b/tests/vm_inventory_contract.cpp
+index 0a8e305..726b4d5 100644
+--- a/tests/vm_inventory_contract.cpp
++++ b/tests/vm_inventory_contract.cpp
+@@ -2157,6 +2157,25 @@ void daemon_bugfix_contracts() {
+         vm::HostFacts host; host.has_gzvm = true;
+         auto launch = vm::crosvm_command(cfg, {}, {}, host);
+         check(!has_flag(launch.argv, "--swiotlb"), "unprotected GenieZone omits --swiotlb");
++        {
++            auto profile = cfg;
++            profile["cpu_count"] = 8;
++            profile["memory_mb"] = 4096;
++            auto placement = [&]() {
++                return env_of(vm::crosvm_command(profile, {}, {}, host), "GZVM_PHONE_PLACEMENT");
++            };
++            check(placement().empty(), "placement is opt-in");
++            profile["gzvm_phone_placement"] = true;
++            check(placement() == "1", "enable phone placement independently of VM name");
++            profile["cpu_count"] = 4;
++            check(placement().empty(), "ignore unsupported CPU count");
++            profile["cpu_count"] = 8;
++            profile["memory_mb"] = 2048;
++            check(placement().empty(), "ignore unsupported RAM size");
++            profile["memory_mb"] = 4096;
++            profile["gzvm_phone_placement"] = false;
++            check(placement() == "0", "disable phone placement");
++        }
+         cfg["protected_vm"] = "PROTECTED_WITHOUT_FIRMWARE";
+         launch = vm::crosvm_command(cfg, {}, {}, host);
+         check(arg_after(launch.argv, "--swiotlb") == "256", "protected GenieZone keeps --swiotlb 256");
+diff --git a/vm/crosvm_command.cpp b/vm/crosvm_command.cpp
+index 7d5415e..9bcb69c 100644
+--- a/vm/crosvm_command.cpp
++++ b/vm/crosvm_command.cpp
+@@ -1349,6 +1349,12 @@ struct Builder {
+ 
+     void environment(CrosvmLaunch& launch) const {
+         auto& env = launch.env;
++        // A dedicated profile setting survives removal of arbitrary imported environment entries.
++        if (present(item, "gzvm_phone_placement") &&
++            resolve_hypervisor(item, host, Backend::crosvm) == "GENIEZONE" &&
++            integer(item, "cpu_count", 1) == 8 && integer(item, "memory_mb", 512) == 4096) {
++            env.emplace_back("GZVM_PHONE_PLACEMENT", boolean(item, "gzvm_phone_placement", false) ? "1" : "0");
++        }
+         process_environment(item, host, env);
+         const auto turnip = path_join(data_dir, "usr", "lib", "libvulkan_freedreno.so");
+         const bool non_adreno = xring_o1() || (host.has_kgsl.has_value() && !*host.has_kgsl);

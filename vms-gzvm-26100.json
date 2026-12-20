@@ -6,6 +6,7 @@
   "memory_mb": 4096,
   "swiotlb_mb": 0,
   "cpu_count": 8,
+  "gzvm_phone_placement": true,
   "cpu_topology_auto": false,
   "smt": false,
   "pmu": false,
